@@ -120,6 +120,30 @@ ConvertLine16To24(BYTE *target, const WORD *source, DDSFormat16 format, int widt
 	}
 }
 
+// Alpha masks of the 16-bit formats, RGB565 has none
+#define DDS_4444_ALPHA_MASK	0xF000
+#define DDS_1555_ALPHA_MASK	0x8000
+
+/**
+Convert a 16-bit line with alpha to a 32-bit line
+@param target 32-bit destination line
+@param source 16-bit source line
+@param format 16-bit format, RGB444 or RGB555
+@param width_in_pixels Size of the line in pixels
+*/
+static void
+ConvertLine16To32(BYTE *target, const WORD *source, DDSFormat16 format, int width_in_pixels) {
+	for (int cols = 0; cols < width_in_pixels; cols++) {
+		ConvertLine16To24(target, source + cols, format, 1);
+		if (format == RGB444) {
+			target[FI_RGBA_ALPHA] = (BYTE)(((source[cols] >> 12) * 0xFF) / 0x0F);
+		} else {
+			target[FI_RGBA_ALPHA] = (source[cols] & DDS_1555_ALPHA_MASK) ? 0xFF : 0x00;
+		}
+		target += 4;
+	}
+}
+
 // ----------------------------------------------------------
 //   Definitions for the DDS format
 // ----------------------------------------------------------
@@ -480,6 +504,26 @@ IsRGB8Format(const DDPIXELFORMAT *ddspf) {
 }
 
 /**
+Tell whether an uncompressed format has an alpha channel the loader reads
+*/
+static BOOL
+HasAlphaChannel(const DDPIXELFORMAT *ddspf, DDSFormat16 format16) {
+	if ((ddspf->dwFlags & DDPF_ALPHAPIXELS) != DDPF_ALPHAPIXELS) {
+		return FALSE;
+	}
+	switch (format16) {
+		case RGB444:
+			return ddspf->dwRGBAlphaBitMask == DDS_4444_ALPHA_MASK;
+		case RGB555:
+			return ddspf->dwRGBAlphaBitMask == DDS_1555_ALPHA_MASK;
+		case RGB565:
+			return FALSE;
+		default:
+			return ddspf->dwRGBBitCount == 32;
+	}
+}
+
+/**
 Get the pixel format of an uncompressed DXGI format
 @return Returns FALSE if the format is not supported
 */
@@ -643,9 +687,9 @@ LoadRGB(const DDSURFACEDESC2 *desc, BOOL header_only, FreeImageIO *io, fi_handle
 		return NULL;
 	}
 
-	const BOOL bIsTransparent = (bpp == 32) && ((ddspf->dwFlags & DDPF_ALPHAPIXELS) == DDPF_ALPHAPIXELS) ? TRUE : FALSE;
+	const BOOL bIsTransparent = HasAlphaChannel(ddspf, format16);
 
-	// 16-bit pixels are converted to 24-bit, 32-bit pixels without alpha too
+	// pixels with alpha give a 32-bit dib, the others a 24-bit one
 	const int dib_bpp = bIsTransparent ? 32 : 24;
 	dib = FreeImage_AllocateHeader(header_only, width, height, dib_bpp, FI_RGBA_RED_MASK, FI_RGBA_GREEN_MASK, FI_RGBA_BLUE_MASK);
 	if (dib == NULL || header_only) {
@@ -686,7 +730,11 @@ LoadRGB(const DDSURFACEDESC2 *desc, BOOL header_only, FreeImageIO *io, fi_handle
 				SwapShort((WORD*)pixels + x);
 			}
 #endif
-			ConvertLine16To24(dst, (const WORD*)pixels, format16, width);
+			if (bIsTransparent) {
+				ConvertLine16To32(dst, (const WORD*)pixels, format16, width);
+			} else {
+				ConvertLine16To24(dst, (const WORD*)pixels, format16, width);
+			}
 			continue;
 		}
 

@@ -139,6 +139,9 @@ if(TARGET FreeImage::FreeImage)
     
     # 设置其他有用的变量
     set(FREEIMAGE_FOUND TRUE)
+
+    # DDS 插件能否解码 BC6H 和 BC7：版本号没有变化，使用者用它识别旧的安装
+    set(FREEIMAGE_DDS_BC6H_BC7 TRUE)
     set(FreeImage_FOUND TRUE)
     
     # 版本信息
