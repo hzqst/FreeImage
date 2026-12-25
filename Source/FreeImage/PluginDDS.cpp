@@ -24,6 +24,11 @@
 #include "FreeImage.h"
 #include "Utilities.h"
 
+// Block decoders for BC1 to BC7 (https://github.com/iOrange/bcdec, MIT or public domain)
+#define BCDEC_STATIC
+#define BCDEC_IMPLEMENTATION
+#include "bcdec/bcdec.h"
+
 // ----------------------------------------------------------
 //   Definitions for the RGB 444 format
 // ----------------------------------------------------------
@@ -278,6 +283,45 @@ typedef struct tagDDSHEADER {
 	DDSURFACEDESC2 surfaceDesc;
 } DDSHEADER;
 
+/**
+DDS_HEADER_DXT10 structure, follows DDSHEADER when dwFourCC is DX10
+*/
+typedef struct tagDDSHEADERDXT10 {
+	DWORD dxgiFormat;			//! see DDSDXGIFormat
+	DWORD resourceDimension;	//! see DDS_DIMENSION_*
+	DWORD miscFlag;
+	DWORD arraySize;
+	DWORD miscFlags2;
+} DDSHEADERDXT10;
+
+enum {
+	DDS_DIMENSION_TEXTURE2D = 3
+};
+
+/**
+The DXGI_FORMAT values the loader supports. The sRGB formats hold the same bits as the others.
+*/
+enum DDSDXGIFormat {
+	DDS_DXGI_R8G8B8A8_UNORM = 28,
+	DDS_DXGI_R8G8B8A8_UNORM_SRGB = 29,
+	DDS_DXGI_BC1_UNORM = 71,
+	DDS_DXGI_BC1_UNORM_SRGB = 72,
+	DDS_DXGI_BC2_UNORM = 74,
+	DDS_DXGI_BC2_UNORM_SRGB = 75,
+	DDS_DXGI_BC3_UNORM = 77,
+	DDS_DXGI_BC3_UNORM_SRGB = 78,
+	DDS_DXGI_BC4_UNORM = 80,
+	DDS_DXGI_BC5_UNORM = 83,
+	DDS_DXGI_B8G8R8A8_UNORM = 87,
+	DDS_DXGI_B8G8R8X8_UNORM = 88,
+	DDS_DXGI_B8G8R8A8_UNORM_SRGB = 91,
+	DDS_DXGI_B8G8R8X8_UNORM_SRGB = 93,
+	DDS_DXGI_BC6H_UF16 = 95,
+	DDS_DXGI_BC6H_SF16 = 96,
+	DDS_DXGI_BC7_UNORM = 98,
+	DDS_DXGI_BC7_UNORM_SRGB = 99
+};
+
 #define MAKEFOURCC(ch0, ch1, ch2, ch3) \
 	((DWORD)(BYTE)(ch0) | ((DWORD)(BYTE)(ch1) << 8) |   \
     ((DWORD)(BYTE)(ch2) << 16) | ((DWORD)(BYTE)(ch3) << 24 ))
@@ -287,51 +331,11 @@ typedef struct tagDDSHEADER {
 #define FOURCC_DXT3	MAKEFOURCC('D','X','T','3')
 #define FOURCC_DXT4	MAKEFOURCC('D','X','T','4')
 #define FOURCC_DXT5	MAKEFOURCC('D','X','T','5')
-
-// ----------------------------------------------------------
-//   Structures used by DXT textures
-// ----------------------------------------------------------
-
-typedef struct tagColor8888 {
-	BYTE b;
-	BYTE g;
-	BYTE r;
-	BYTE a;
-} Color8888;
-
-typedef struct tagColor565 {
-	WORD b : 5;
-	WORD g : 6;
-	WORD r : 5;
-} Color565;
-
-typedef struct tagDXTColBlock {
-	Color565 colors[2];
-	BYTE row[4];
-} DXTColBlock;
-
-typedef struct tagDXTAlphaBlockExplicit {
-	WORD row[4];
-} DXTAlphaBlockExplicit;
-
-typedef struct tagDXTAlphaBlock3BitLinear {
-	BYTE alpha[2];
-	BYTE data[6];
-} DXTAlphaBlock3BitLinear;
-
-typedef struct tagDXT1Block {
-	DXTColBlock color;
-} DXT1Block;
-
-typedef struct tagDXT3Block {		// also used by dxt2
-	DXTAlphaBlockExplicit alpha;
-	DXTColBlock color;
-} DXT3Block;
-
-typedef struct tagDXT5Block {		// also used by dxt4
-	DXTAlphaBlock3BitLinear alpha;
-	DXTColBlock color;
-} DXT5Block;
+#define FOURCC_ATI1	MAKEFOURCC('A','T','I','1')
+#define FOURCC_BC4U	MAKEFOURCC('B','C','4','U')
+#define FOURCC_ATI2	MAKEFOURCC('A','T','I','2')
+#define FOURCC_BC5U	MAKEFOURCC('B','C','5','U')
+#define FOURCC_DX10	MAKEFOURCC('D','X','1','0')
 
 #ifdef _WIN32
 #	pragma pack(pop)
@@ -356,226 +360,243 @@ SwapHeader(DDSHEADER *header) {
 	for(int i=0; i<11; i++) {
 		SwapLong(&header->surfaceDesc.dwReserved1[i]);
 	}
-	SwapLong(&header->surfaceDesc.ddpfPixelFormat.dwSize);
-	SwapLong(&header->surfaceDesc.ddpfPixelFormat.dwFlags);
-	SwapLong(&header->surfaceDesc.ddpfPixelFormat.dwFourCC);
-	SwapLong(&header->surfaceDesc.ddpfPixelFormat.dwRGBBitCount);
-	SwapLong(&header->surfaceDesc.ddpfPixelFormat.dwRBitMask);
-	SwapLong(&header->surfaceDesc.ddpfPixelFormat.dwGBitMask);
-	SwapLong(&header->surfaceDesc.ddpfPixelFormat.dwBBitMask);
-	SwapLong(&header->surfaceDesc.ddpfPixelFormat.dwRGBAlphaBitMask);
+	SwapLong(&header->surfaceDesc.ddspf.dwSize);
+	SwapLong(&header->surfaceDesc.ddspf.dwFlags);
+	SwapLong(&header->surfaceDesc.ddspf.dwFourCC);
+	SwapLong(&header->surfaceDesc.ddspf.dwRGBBitCount);
+	SwapLong(&header->surfaceDesc.ddspf.dwRBitMask);
+	SwapLong(&header->surfaceDesc.ddspf.dwGBitMask);
+	SwapLong(&header->surfaceDesc.ddspf.dwBBitMask);
+	SwapLong(&header->surfaceDesc.ddspf.dwRGBAlphaBitMask);
 	SwapLong(&header->surfaceDesc.ddsCaps.dwCaps1);
 	SwapLong(&header->surfaceDesc.ddsCaps.dwCaps2);
 	SwapLong(&header->surfaceDesc.ddsCaps.dwReserved[0]);
 	SwapLong(&header->surfaceDesc.ddsCaps.dwReserved[1]);
 	SwapLong(&header->surfaceDesc.dwReserved2);
 }
+
+static void
+SwapHeaderDXT10(DDSHEADERDXT10 *header) {
+	SwapLong(&header->dxgiFormat);
+	SwapLong(&header->resourceDimension);
+	SwapLong(&header->miscFlag);
+	SwapLong(&header->arraySize);
+	SwapLong(&header->miscFlags2);
+}
 #endif
 
 // ==========================================================
 
 /**
-Get the 4 possible colors for a block
+Block compressed formats
 */
-static void 
-GetBlockColors(const DXTColBlock *block, Color8888 colors[4], bool isDXT1) {
+typedef enum {
+	DDS_BLOCK_UNKNOWN = 0,
+	DDS_BLOCK_BC1,
+	DDS_BLOCK_BC2,
+	DDS_BLOCK_BC3,
+	DDS_BLOCK_BC4,
+	DDS_BLOCK_BC5,
+	DDS_BLOCK_BC6H_UF16,
+	DDS_BLOCK_BC6H_SF16,
+	DDS_BLOCK_BC7
+} DDSBlockFormat;
 
-	// expand from 565 to 888
-	for (int i = 0; i < 2; i++)	{
-		colors[i].a = 0xFF;
-		/*
-		colors[i].r = (BYTE)(unsigned(block->colors[i].r) * 0xFF / 0x1F);
-		colors[i].g = (BYTE)(unsigned(block->colors[i].g) * 0xFF / 0x3F);
-		colors[i].b = (BYTE)(unsigned(block->colors[i].b) * 0xFF / 0x1F);
-		*/
-		colors[i].r = (BYTE)((unsigned(block->colors[i].r) << 3U) | (unsigned(block->colors[i].r) >> 2U));
-		colors[i].g = (BYTE)((unsigned(block->colors[i].g) << 2U) | (unsigned(block->colors[i].g) >> 4U));
-		colors[i].b = (BYTE)((unsigned(block->colors[i].b) << 3U) | (unsigned(block->colors[i].b) >> 2U));
-	}
+/** Masks of the first four bytes of a pixel */
+#define DDS_LOW_MASK		0x000000FF
+#define DDS_MIDDLE_MASK		0x0000FF00
+#define DDS_HIGH_MASK		0x00FF0000
+#define DDS_ALPHA_MASK		0xFF000000
 
-	const WORD *wCol = (WORD *)block->colors;
-	if ((wCol[0] > wCol[1]) || !isDXT1) {
-		// 4 color block
-		for (unsigned i = 0; i < 2; i++)	{
-			colors[i + 2].a = 0xFF;
-			colors[i + 2].r = (BYTE)((unsigned(colors[0].r) * (2 - i) + unsigned(colors[1].r) * (1 + i)) / 3);
-			colors[i + 2].g = (BYTE)((unsigned(colors[0].g) * (2 - i) + unsigned(colors[1].g) * (1 + i)) / 3);
-			colors[i + 2].b = (BYTE)((unsigned(colors[0].b) * (2 - i) + unsigned(colors[1].b) * (1 + i)) / 3);
-		}
-	}
-	else {
-		// 3 color block, number 4 is transparent
-		colors[2].a = 0xFF;
-		colors[2].r = (BYTE)((unsigned(colors[0].r) + unsigned(colors[1].r)) / 2);
-		colors[2].g = (BYTE)((unsigned(colors[0].g) + unsigned(colors[1].g)) / 2);
-		colors[2].b = (BYTE)((unsigned(colors[0].b) + unsigned(colors[1].b)) / 2);
+/** Width and height of a block in pixels */
+#define DDS_BLOCK_SIZE		4
+/** Size of a BC1 or BC4 block, and of a block of the other formats, in bytes */
+#define DDS_SMALL_BLOCK_BYTES	8
+#define DDS_LARGE_BLOCK_BYTES	16
 
-		colors[3].a = 0x00;
-		colors[3].g = 0x00;
-		colors[3].b = 0x00;
-		colors[3].r = 0x00;
+/**
+Get the block format of a FourCC
+*/
+static DDSBlockFormat
+GetFourCCBlockFormat(DWORD dwFourCC) {
+	switch (dwFourCC) {
+		case FOURCC_DXT1:
+			return DDS_BLOCK_BC1;
+		case FOURCC_DXT3:
+			return DDS_BLOCK_BC2;
+		case FOURCC_DXT5:
+			return DDS_BLOCK_BC3;
+		case FOURCC_ATI1:
+		case FOURCC_BC4U:
+			return DDS_BLOCK_BC4;
+		case FOURCC_ATI2:
+		case FOURCC_BC5U:
+			return DDS_BLOCK_BC5;
+		default:
+			return DDS_BLOCK_UNKNOWN;
 	}
 }
 
-typedef struct DXT_INFO_1 {
-	typedef DXT1Block Block;
-	enum {
-		isDXT1 = 1,
-		bytesPerBlock = 8
-	};
-} DXT_INFO_1;
-
-typedef struct DXT_INFO_3 {
-	typedef DXT3Block Block;
-	enum {
-		isDXT1 = 1,
-		bytesPerBlock = 16
-	};
-} DXT_INFO_3;
-
-typedef struct DXT_INFO_5 {
-	typedef DXT5Block Block;
-	enum {
-		isDXT1 = 1,
-		bytesPerBlock = 16
-	};
-} DXT_INFO_5;
+/**
+Get the block format of a DXGI format
+*/
+static DDSBlockFormat
+GetDXGIBlockFormat(DWORD dxgiFormat) {
+	switch (dxgiFormat) {
+		case DDS_DXGI_BC1_UNORM:
+		case DDS_DXGI_BC1_UNORM_SRGB:
+			return DDS_BLOCK_BC1;
+		case DDS_DXGI_BC2_UNORM:
+		case DDS_DXGI_BC2_UNORM_SRGB:
+			return DDS_BLOCK_BC2;
+		case DDS_DXGI_BC3_UNORM:
+		case DDS_DXGI_BC3_UNORM_SRGB:
+			return DDS_BLOCK_BC3;
+		case DDS_DXGI_BC4_UNORM:
+			return DDS_BLOCK_BC4;
+		case DDS_DXGI_BC5_UNORM:
+			return DDS_BLOCK_BC5;
+		case DDS_DXGI_BC6H_UF16:
+			return DDS_BLOCK_BC6H_UF16;
+		case DDS_DXGI_BC6H_SF16:
+			return DDS_BLOCK_BC6H_SF16;
+		case DDS_DXGI_BC7_UNORM:
+		case DDS_DXGI_BC7_UNORM_SRGB:
+			return DDS_BLOCK_BC7;
+		default:
+			return DDS_BLOCK_UNKNOWN;
+	}
+}
 
 /**
-Base decoder
+Tell whether the color channels of a 24- or 32-bit format are its first three bytes, in RGB or BGR order
 */
-template <class DXT_INFO> class DXT_BLOCKDECODER_BASE {
-protected:
-	Color8888 m_colors[4];
-	const typename DXT_INFO::Block *m_pBlock;
-	unsigned m_colorRow;
+static BOOL
+IsRGB8Format(const DDPIXELFORMAT *ddspf) {
+	const BOOL bRGB = (ddspf->dwRBitMask == DDS_LOW_MASK) && (ddspf->dwBBitMask == DDS_HIGH_MASK);
+	const BOOL bBGR = (ddspf->dwRBitMask == DDS_HIGH_MASK) && (ddspf->dwBBitMask == DDS_LOW_MASK);
 
-public:
-	void Setup(const BYTE *pBlock) {
-		// get a pointer to the block
-		m_pBlock = (const typename DXT_INFO::Block *)pBlock;
+	return (ddspf->dwGBitMask == DDS_MIDDLE_MASK) && (bRGB || bBGR);
+}
 
-		// get the 4 possible colors for a block
-		GetBlockColors(&m_pBlock->color, m_colors, DXT_INFO::isDXT1);
+/**
+Get the pixel format of an uncompressed DXGI format
+@return Returns FALSE if the format is not supported
+*/
+static BOOL
+GetDXGIPixelFormat(DWORD dxgiFormat, DDPIXELFORMAT *ddspf) {
+	BOOL bRedFirst = FALSE;
+	BOOL bAlpha = TRUE;
+
+	switch (dxgiFormat) {
+		case DDS_DXGI_R8G8B8A8_UNORM:
+		case DDS_DXGI_R8G8B8A8_UNORM_SRGB:
+			bRedFirst = TRUE;
+			break;
+		case DDS_DXGI_B8G8R8A8_UNORM:
+		case DDS_DXGI_B8G8R8A8_UNORM_SRGB:
+			break;
+		case DDS_DXGI_B8G8R8X8_UNORM:
+		case DDS_DXGI_B8G8R8X8_UNORM_SRGB:
+			bAlpha = FALSE;
+			break;
+		default:
+			return FALSE;
 	}
 
-	/**
-	Update y scanline
-	*/
-	void SetY(const int y) {
-		m_colorRow = m_pBlock->color.row[y];
+	ddspf->dwFlags = DDPF_RGB | (bAlpha ? DDPF_ALPHAPIXELS : 0);
+	ddspf->dwRGBBitCount = 32;
+	ddspf->dwRBitMask = bRedFirst ? DDS_LOW_MASK : DDS_HIGH_MASK;
+	ddspf->dwGBitMask = DDS_MIDDLE_MASK;
+	ddspf->dwBBitMask = bRedFirst ? DDS_HIGH_MASK : DDS_LOW_MASK;
+	ddspf->dwRGBAlphaBitMask = bAlpha ? DDS_ALPHA_MASK : 0;
+
+	return TRUE;
+}
+
+/**
+Decode a block
+@param format Block format
+@param block Compressed block
+@param pixels Decoded pixels, rows top to bottom without padding: 
+R bytes (BC4), RG bytes (BC5), RGB floats (BC6H) or RGBA bytes (others)
+*/
+static void
+DecodeBlock(DDSBlockFormat format, const BYTE *block, void *pixels) {
+	switch (format) {
+		case DDS_BLOCK_BC1:
+			bcdec_bc1(block, pixels, DDS_BLOCK_SIZE * 4);
+			break;
+		case DDS_BLOCK_BC2:
+			bcdec_bc2(block, pixels, DDS_BLOCK_SIZE * 4);
+			break;
+		case DDS_BLOCK_BC3:
+			bcdec_bc3(block, pixels, DDS_BLOCK_SIZE * 4);
+			break;
+		case DDS_BLOCK_BC4:
+			bcdec_bc4(block, pixels, DDS_BLOCK_SIZE);
+			break;
+		case DDS_BLOCK_BC5:
+			bcdec_bc5(block, pixels, DDS_BLOCK_SIZE * 2);
+			break;
+		case DDS_BLOCK_BC6H_UF16:
+		case DDS_BLOCK_BC6H_SF16:
+			// the pitch is a number of floats
+			bcdec_bc6h_float(block, pixels, DDS_BLOCK_SIZE * 3, format == DDS_BLOCK_BC6H_SF16);
+			break;
+		case DDS_BLOCK_BC7:
+			bcdec_bc7(block, pixels, DDS_BLOCK_SIZE * 4);
+			break;
+		default:
+			break;
 	}
+}
 
-	/**
-	Get Color at (x, y) where y is set by SetY
-	@see SetY
-	*/
-	void GetColor(const int x, Color8888 *color) {
-		unsigned bits = (m_colorRow >> (x * 2)) & 3;
-		memcpy(color, &m_colors[bits], sizeof(Color8888));
-	}
+/**
+Copy a row of a decoded block to a scanline
+@param format Block format
+@param pixels Decoded pixels of the block, see DecodeBlock
+@param row Row of the block
+@param scanline Destination scanline
+@param x First pixel of the block in the scanline
+@param count Number of pixels to copy
+*/
+static void
+CopyBlockRow(DDSBlockFormat format, const void *pixels, int row, BYTE *scanline, int x, int count) {
+	const int first = row * DDS_BLOCK_SIZE;
 
-};
-
-class DXT_BLOCKDECODER_1 : public DXT_BLOCKDECODER_BASE<DXT_INFO_1> {
-public:
-	typedef DXT_INFO_1 INFO;
-};
-
-class DXT_BLOCKDECODER_3 : public DXT_BLOCKDECODER_BASE<DXT_INFO_3> {
-public:
-	typedef DXT_BLOCKDECODER_BASE<DXT_INFO_3> base;
-	typedef DXT_INFO_3 INFO;
-
-protected:
-	unsigned m_alphaRow;
-
-public:
-	void SetY(int y) {
-		base::SetY(y);
-		m_alphaRow = m_pBlock->alpha.row[y];
-	}
-
-	/**
-	Get the color at (x, y) where y is set by SetY
-	@see SetY
-	*/
-	void GetColor(int x, Color8888 *color) {
-		base::GetColor(x, color);
-		const unsigned bits = (m_alphaRow >> (x * 4)) & 0xF;
-		color->a = (BYTE)((bits * 0xFF) / 0xF);
-	}
-};
-
-class DXT_BLOCKDECODER_5 : public DXT_BLOCKDECODER_BASE<DXT_INFO_5> {
-public:
-	typedef DXT_BLOCKDECODER_BASE<DXT_INFO_5> base;
-	typedef DXT_INFO_5 INFO;
-
-protected:
-	unsigned m_alphas[8];
-	unsigned m_alphaBits;
-	int m_offset;
-
-public:
-	void Setup (const BYTE *pBlock) {
-		base::Setup (pBlock);
-
-		const DXTAlphaBlock3BitLinear &block = m_pBlock->alpha;
-		m_alphas[0] = block.alpha[0];
-		m_alphas[1] = block.alpha[1];
-		if (m_alphas[0] > m_alphas[1]) {
-			// 8 alpha block
-			for (int i = 0; i < 6; i++) {
-				m_alphas[i + 2] = ((6 - i) * m_alphas[0] + (1 + i) * m_alphas[1] + 3) / 7;
+	switch (format) {
+		case DDS_BLOCK_BC4:
+			memcpy(scanline + x, (const BYTE*)pixels + first, count);
+			break;
+		case DDS_BLOCK_BC5: {
+			const BYTE *src = (const BYTE*)pixels + first * 2;
+			BYTE *dst = scanline + x * 3;
+			for (int i = 0; i < count; i++) {
+				dst[FI_RGBA_RED] = src[0];
+				dst[FI_RGBA_GREEN] = src[1];
+				dst[FI_RGBA_BLUE] = 0;
+				src += 2;
+				dst += 3;
 			}
+			break;
 		}
-		else {
-			// 6 alpha block
-			for (int i = 0; i < 4; i++) {
-				m_alphas[i + 2] = ((4 - i) * m_alphas[0] + (1 + i) * m_alphas[1] + 2) / 5;
+		case DDS_BLOCK_BC6H_UF16:
+		case DDS_BLOCK_BC6H_SF16:
+			memcpy((FIRGBF*)scanline + x, (const float*)pixels + first * 3, count * sizeof(FIRGBF));
+			break;
+		default: {
+			const BYTE *src = (const BYTE*)pixels + first * 4;
+			BYTE *dst = scanline + x * 4;
+			for (int i = 0; i < count; i++) {
+				dst[FI_RGBA_RED] = src[0];
+				dst[FI_RGBA_GREEN] = src[1];
+				dst[FI_RGBA_BLUE] = src[2];
+				dst[FI_RGBA_ALPHA] = src[3];
+				src += 4;
+				dst += 4;
 			}
-			m_alphas[6] = 0;
-			m_alphas[7] = 0xFF;
-		}
-	}
-
-	void SetY(const int y) {
-		base::SetY(y);
-		const int i = y / 2;
-		const DXTAlphaBlock3BitLinear &block = m_pBlock->alpha;
-		const BYTE *data = &block.data[i * 3];
-		m_alphaBits = unsigned(data[0]) | (unsigned(data[1]) << 8) | (unsigned(data[2]) << 16);
-		m_offset = (y & 1) * 12;
-	}
-
-	/**
-	Get the color at (x, y) where y is set by SetY
-	@see SetY
-	*/
-	void GetColor(int x, Color8888 *color) {
-		base::GetColor(x, color);
-		unsigned bits = (m_alphaBits >> (x * 3 + m_offset)) & 7;
-		color->a = (BYTE)m_alphas[bits];
-	}
-};
-
-template <class DECODER> void DecodeDXTBlock (BYTE *dstData, const BYTE *srcBlock, long dstPitch, int bw, int bh) {
-	DECODER decoder;
-	decoder.Setup(srcBlock);
-	for (int y = 0; y < bh; y++) {
-		BYTE *dst = dstData - y * dstPitch;
-		// update scanline
-		decoder.SetY(y);
-		for (int x = 0; x < bw; x++) {
-			// GetColor(x, y, dst)
-			Color8888 *color = (Color8888*)dst;
-			decoder.GetColor(x, color);
-
-#if FREEIMAGE_COLORORDER == FREEIMAGE_COLORORDER_RGB 
-			INPLACESWAP(dst[FI_RGBA_RED], dst[FI_RGBA_BLUE]);
-#endif 
-			dst += 4;
+			break;
 		}
 	}
 }
@@ -592,11 +613,13 @@ static int s_format_id;
 
 /**
 @param desc DDS_HEADER structure
+@param header_only TRUE to load no pixels
 @param io FreeImage IO
 @param handle FreeImage handle
+@return Returns NULL if the format is not supported or the file is truncated
 */
 static FIBITMAP *
-LoadRGB(const DDSURFACEDESC2 *desc, FreeImageIO *io, fi_handle handle) {
+LoadRGB(const DDSURFACEDESC2 *desc, BOOL header_only, FreeImageIO *io, fi_handle handle) {
 	FIBITMAP *dib = NULL;
 	DDSFormat16 format16 = RGB_UNKNOWN;	// for 16-bit formats
 
@@ -612,14 +635,21 @@ LoadRGB(const DDSURFACEDESC2 *desc, FreeImageIO *io, fi_handle handle) {
 	if (bpp == 16) {
 		// get the 16-bit format
 		format16 = GetRGB16Format(ddspf->dwRBitMask, ddspf->dwGBitMask, ddspf->dwBBitMask);
-		// allocate a 24-bit dib, conversion from 16- to 24-bit will be done later
-		dib = FreeImage_Allocate(width, height, 24);
+		if (format16 == RGB_UNKNOWN) {
+			return NULL;
+		}
 	}
-	else {
-		dib = FreeImage_Allocate(width, height, bpp, ddspf->dwRBitMask, ddspf->dwGBitMask, ddspf->dwBBitMask);
-	}
-	if (dib == NULL) {
+	else if ((bpp != 24 && bpp != 32) || !IsRGB8Format(ddspf)) {
 		return NULL;
+	}
+
+	const BOOL bIsTransparent = (bpp == 32) && ((ddspf->dwFlags & DDPF_ALPHAPIXELS) == DDPF_ALPHAPIXELS) ? TRUE : FALSE;
+
+	// 16-bit pixels are converted to 24-bit, 32-bit pixels without alpha too
+	const int dib_bpp = bIsTransparent ? 32 : 24;
+	dib = FreeImage_AllocateHeader(header_only, width, height, dib_bpp, FI_RGBA_RED_MASK, FI_RGBA_GREEN_MASK, FI_RGBA_BLUE_MASK);
+	if (dib == NULL || header_only) {
+		return dib;
 	}
 
 	// read the file
@@ -627,158 +657,173 @@ LoadRGB(const DDSURFACEDESC2 *desc, FreeImageIO *io, fi_handle handle) {
 
 	const int line = CalculateLine(width, bpp);
 	const int filePitch = ((desc->dwFlags & DDSD_PITCH) == DDSD_PITCH) ? (int)desc->dwPitchOrLinearSize : line;
-	const long delta = (long)filePitch - (long)line;
+	const long delta = (filePitch > line) ? (long)filePitch - (long)line : 0;
 
-	if (bpp == 16) {
-		BYTE *pixels = (BYTE*)malloc(line * sizeof(BYTE));
-		if (pixels) {
-			for (int y = 0; y < height; y++) {
-				BYTE *dst_bits = FreeImage_GetScanLine(dib, height - y - 1);
-				// get the 16-bit RGB pixels
-				io->read_proc(pixels, 1, line, handle);
-				io->seek_proc(handle, delta, SEEK_CUR);
-				// convert to 24-bit
-				ConvertLine16To24(dst_bits, (const WORD*)pixels, format16, width);
-			}
-		}
-		free(pixels);
-	}
-	else {
-		for (int y = 0; y < height; y++) {
-			BYTE *pixels = FreeImage_GetScanLine(dib, height - y - 1);
-			io->read_proc(pixels, 1, line, handle);
+	// the first byte of a pixel is red or blue
+	const BOOL bRedFirst = (ddspf->dwRBitMask == DDS_LOW_MASK);
+	const int red = bRedFirst ? 0 : 2;
+	const int blue = bRedFirst ? 2 : 0;
+	const int src_bytespp = bpp / 8;
+	const int dst_bytespp = dib_bpp / 8;
+
+	BYTE *pixels = (BYTE*)malloc(line * sizeof(BYTE));
+	BOOL bSuccess = (pixels != NULL);
+
+	for (int y = 0; bSuccess && y < height; y++) {
+		if (y > 0 && delta > 0) {
 			io->seek_proc(handle, delta, SEEK_CUR);
 		}
-	}
-
-#if FREEIMAGE_COLORORDER == FREEIMAGE_COLORORDER_RGB
-	// Calculate the number of bytes per pixel (3 for 24-bit or 4 for 32-bit)
-	const int bytespp = FreeImage_GetLine(dib) / width;
-
-	for (int y = 0; y < height; y++) {
-		BYTE *pixels = FreeImage_GetScanLine(dib, y);
-		for (int x = 0; x < width; x++) {
-			INPLACESWAP(pixels[FI_RGBA_RED], pixels[FI_RGBA_BLUE]);
-			pixels += bytespp;
+		if (io->read_proc(pixels, 1, line, handle) != (unsigned)line) {
+			bSuccess = FALSE;
+			break;
 		}
-	}
+
+		BYTE *dst = FreeImage_GetScanLine(dib, height - y - 1);
+
+		if (bpp == 16) {
+#ifdef FREEIMAGE_BIGENDIAN
+			for (int x = 0; x < width; x++) {
+				SwapShort((WORD*)pixels + x);
+			}
 #endif
-	
-	// enable transparency
-	BOOL bIsTransparent = (bpp != 16) && ((ddspf->dwFlags & DDPF_ALPHAPIXELS) == DDPF_ALPHAPIXELS) ? TRUE : FALSE;
-	FreeImage_SetTransparent(dib, bIsTransparent);
-
-	if (!bIsTransparent && bpp == 32) {
-		// no transparency: convert to 24-bit
-		FIBITMAP *old = dib;
-		dib = FreeImage_ConvertTo24Bits(old);
-		FreeImage_Unload(old);
-	}
-
-	return dib;
-}
-
-/**
-@param io FreeImage IO
-@param handle FreeImage handle
-@param dib Returned dib (already allocated)
-@param width Image width
-@param height Image height
-*/
-template <class DECODER> static void 
-LoadDXT_Helper(FreeImageIO *io, fi_handle handle, FIBITMAP *dib, int width, int height) {
-	typedef typename DECODER::INFO INFO;
-	typedef typename INFO::Block Block;
-
-	// get the size of a line in bytes
-	int line = CalculateLine(width, FreeImage_GetBPP(dib));
-
-	Block *input_buffer = new(std::nothrow) Block[(width + 3) / 4];
-	if (!input_buffer) {
-		return;
-	}
-
-	const int widthRest = (int) width & 3;
-	const int heightRest = (int) height & 3;
-	const int inputLine = (width + 3) / 4;
-	int y = 0;
-
-	if (height >= 4) {
-		for (; y < height; y += 4) {
-			io->read_proc (input_buffer, sizeof(typename INFO::Block), inputLine, handle);
-			// TODO: probably need some endian work here
-			const BYTE *pbSrc = (BYTE *)input_buffer;
-			BYTE *pbDst = FreeImage_GetScanLine (dib, height - y - 1);
-
-			if (width >= 4) {
-				for (int x = 0; x < width; x += 4) {
-					DecodeDXTBlock<DECODER>(pbDst, pbSrc, line, 4, 4);
-					pbSrc += INFO::bytesPerBlock;
-					pbDst += 16;	// 4 * 4;
-				}
-			}
-			if (widthRest) {
-				DecodeDXTBlock<DECODER>(pbDst, pbSrc, line, widthRest, 4);
-			}
-		}
-	}
-	if (heightRest)	{
-		io->read_proc (input_buffer, sizeof (typename INFO::Block), inputLine, handle);
-		// TODO: probably need some endian work here
-		const BYTE *pbSrc = (BYTE *)input_buffer;
-		BYTE *pbDst = FreeImage_GetScanLine (dib, height - y - 1);
-
-		if (width >= 4) {
-			for (int x = 0; x < width; x += 4) {
-				DecodeDXTBlock<DECODER>(pbDst, pbSrc, line, 4, heightRest);
-				pbSrc += INFO::bytesPerBlock;
-				pbDst += 16;	// 4 * 4;
-			}
-		}
-		if (widthRest) {
-			DecodeDXTBlock<DECODER>(pbDst, pbSrc, line, widthRest, heightRest);
+			ConvertLine16To24(dst, (const WORD*)pixels, format16, width);
+			continue;
 		}
 
+		const BYTE *src = pixels;
+		for (int x = 0; x < width; x++) {
+			dst[FI_RGBA_RED] = src[red];
+			dst[FI_RGBA_GREEN] = src[1];
+			dst[FI_RGBA_BLUE] = src[blue];
+			if (bIsTransparent) {
+				dst[FI_RGBA_ALPHA] = src[3];
+			}
+			src += src_bytespp;
+			dst += dst_bytespp;
+		}
 	}
+	free(pixels);
 
-	delete [] input_buffer;
-}
-
-/**
-@param decoder_type Decoder to be used, either 1 (DXT1), 3 (DXT3) or 5 (DXT5)
-@param desc DDS_HEADER structure
-@param io FreeImage IO
-@param handle FreeImage handle
-*/
-static FIBITMAP *
-LoadDXT(int decoder_type, const DDSURFACEDESC2 *desc, FreeImageIO *io, fi_handle handle) {
-	// get image size, rounded to 32-bit
-	int width = (int)desc->dwWidth & ~3;
-	int height = (int)desc->dwHeight & ~3;
-
-	// allocate a 32-bit dib
-	FIBITMAP *dib = FreeImage_Allocate(width, height, 32, FI_RGBA_RED_MASK, FI_RGBA_GREEN_MASK, FI_RGBA_BLUE_MASK);
-	if (dib == NULL) {
+	if (!bSuccess) {
+		FreeImage_Unload(dib);
 		return NULL;
 	}
 
-	// select the right decoder, then decode the image
-	switch (decoder_type) {
-		case 1:
-			LoadDXT_Helper<DXT_BLOCKDECODER_1>(io, handle, dib, width, height);
-			break;
-		case 3:
-			LoadDXT_Helper<DXT_BLOCKDECODER_3>(io, handle, dib, width, height);
-			break;
-		case 5:
-			LoadDXT_Helper<DXT_BLOCKDECODER_5>(io, handle, dib, width, height);
-			break;
-		default:
-			break;
-	}
-	
+	// enable transparency
+	FreeImage_SetTransparent(dib, bIsTransparent);
+
 	return dib;
 }
+
+/**
+Allocate the dib a block format decodes to
+*/
+static FIBITMAP *
+AllocateBlockImage(DDSBlockFormat format, BOOL header_only, int width, int height) {
+	switch (format) {
+		case DDS_BLOCK_BC4:
+			return FreeImage_AllocateHeader(header_only, width, height, 8);
+		case DDS_BLOCK_BC5:
+			return FreeImage_AllocateHeader(header_only, width, height, 24, FI_RGBA_RED_MASK, FI_RGBA_GREEN_MASK, FI_RGBA_BLUE_MASK);
+		case DDS_BLOCK_BC6H_UF16:
+		case DDS_BLOCK_BC6H_SF16:
+			return FreeImage_AllocateHeaderT(header_only, FIT_RGBF, width, height);
+		default:
+			return FreeImage_AllocateHeader(header_only, width, height, 32, FI_RGBA_RED_MASK, FI_RGBA_GREEN_MASK, FI_RGBA_BLUE_MASK);
+	}
+}
+
+/**
+@param format Block format
+@param desc DDS_HEADER structure
+@param header_only TRUE to load no pixels
+@param io FreeImage IO
+@param handle FreeImage handle
+@return Returns NULL if the file is truncated
+*/
+static FIBITMAP *
+LoadBlocks(DDSBlockFormat format, const DDSURFACEDESC2 *desc, BOOL header_only, FreeImageIO *io, fi_handle handle) {
+	// the size need not be a multiple of the block size: the last blocks are then cut
+	const int width = (int)desc->dwWidth;
+	const int height = (int)desc->dwHeight;
+
+	FIBITMAP *dib = AllocateBlockImage(format, header_only, width, height);
+	if (dib == NULL || header_only) {
+		return dib;
+	}
+
+	const unsigned block_bytes = (format == DDS_BLOCK_BC1 || format == DDS_BLOCK_BC4) ? DDS_SMALL_BLOCK_BYTES : DDS_LARGE_BLOCK_BYTES;
+	const unsigned blocks = ((unsigned)width + DDS_BLOCK_SIZE - 1) / DDS_BLOCK_SIZE;
+
+	BYTE *input_buffer = (BYTE*)malloc((size_t)blocks * block_bytes);
+	BOOL bSuccess = (input_buffer != NULL);
+
+	// large enough for the RGB floats of BC6H, the largest pixels
+	float pixels[DDS_BLOCK_SIZE * DDS_BLOCK_SIZE * 3];
+
+	for (int y = 0; bSuccess && y < height; y += DDS_BLOCK_SIZE) {
+		if (io->read_proc(input_buffer, block_bytes, blocks, handle) != blocks) {
+			bSuccess = FALSE;
+			break;
+		}
+
+		const int rows = MIN(DDS_BLOCK_SIZE, height - y);
+
+		for (int x = 0; x < width; x += DDS_BLOCK_SIZE) {
+			const int columns = MIN(DDS_BLOCK_SIZE, width - x);
+
+			DecodeBlock(format, input_buffer + (size_t)(x / DDS_BLOCK_SIZE) * block_bytes, pixels);
+
+			for (int row = 0; row < rows; row++) {
+				CopyBlockRow(format, pixels, row, FreeImage_GetScanLine(dib, height - (y + row) - 1), x, columns);
+			}
+		}
+	}
+	free(input_buffer);
+
+	if (!bSuccess) {
+		FreeImage_Unload(dib);
+		return NULL;
+	}
+
+	return dib;
+}
+
+/**
+Load the image of a file with a DDS_HEADER_DXT10 header
+@param desc DDS_HEADER structure
+@param header_only TRUE to load no pixels
+@param io FreeImage IO
+@param handle FreeImage handle, after the DDS_HEADER
+@return Returns NULL if the format is not supported or the file is truncated
+*/
+static FIBITMAP *
+LoadDXT10(const DDSURFACEDESC2 *desc, BOOL header_only, FreeImageIO *io, fi_handle handle) {
+	DDSHEADERDXT10 header;
+
+	if (io->read_proc(&header, sizeof(header), 1, handle) != 1) {
+		return NULL;
+	}
+#ifdef FREEIMAGE_BIGENDIAN
+	SwapHeaderDXT10(&header);
+#endif
+	if (header.resourceDimension != DDS_DIMENSION_TEXTURE2D) {
+		return NULL;
+	}
+
+	const DDSBlockFormat format = GetDXGIBlockFormat(header.dxgiFormat);
+	if (format != DDS_BLOCK_UNKNOWN) {
+		return LoadBlocks(format, desc, header_only, io, handle);
+	}
+
+	DDSURFACEDESC2 rgb_desc = *desc;
+	if (GetDXGIPixelFormat(header.dxgiFormat, &rgb_desc.ddspf)) {
+		return LoadRGB(&rgb_desc, header_only, io, handle);
+	}
+
+	return NULL;
+}
+
 // ==========================================================
 // Plugin Implementation
 // ==========================================================
@@ -835,6 +880,11 @@ SupportsExportType(FREE_IMAGE_TYPE type) {
 	return FALSE;
 }
 
+static BOOL DLL_CALLCONV
+SupportsNoPixels() {
+	return TRUE;
+}
+
 // ----------------------------------------------------------
 
 static void * DLL_CALLCONV
@@ -851,39 +901,43 @@ Close(FreeImageIO *io, fi_handle handle, void *data) {
 static FIBITMAP * DLL_CALLCONV
 Load(FreeImageIO *io, fi_handle handle, int page, int flags, void *data) {
 	DDSHEADER header;
-	FIBITMAP *dib = NULL;
+
+	const BOOL header_only = (flags & FIF_LOAD_NOPIXELS) == FIF_LOAD_NOPIXELS;
 
 	memset(&header, 0, sizeof(header));
-	io->read_proc(&header, 1, sizeof(header), handle);
+	if (io->read_proc(&header, sizeof(header), 1, handle) != 1) {
+		return NULL;
+	}
 #ifdef FREEIMAGE_BIGENDIAN
 	SwapHeader(&header);
 #endif
-	
-	// values which indicate what type of data is in the surface, see DDPF_*
-	const DWORD dwFlags = header.surfaceDesc.ddspf.dwFlags;
 
 	const DDSURFACEDESC2 *surfaceDesc = &(header.surfaceDesc);
 
+	// values which indicate what type of data is in the surface, see DDPF_*
+	const DWORD dwFlags = surfaceDesc->ddspf.dwFlags;
+
+	// the size must be positive as an int
+	if (surfaceDesc->dwWidth == 0 || surfaceDesc->dwHeight == 0 || surfaceDesc->dwWidth > 0x7FFFFFFF || surfaceDesc->dwHeight > 0x7FFFFFFF) {
+		return NULL;
+	}
+
 	if ((dwFlags & DDPF_RGB) == DDPF_RGB) {
 		// uncompressed data
-		dib = LoadRGB(surfaceDesc, io, handle);
+		return LoadRGB(surfaceDesc, header_only, io, handle);
 	}
-	else if ((dwFlags & DDPF_FOURCC) == DDPF_FOURCC) {
-		// compressed data
-		switch (surfaceDesc->ddspf.dwFourCC) {
-			case FOURCC_DXT1:
-				dib = LoadDXT(1, surfaceDesc, io, handle);
-				break;
-			case FOURCC_DXT3:
-				dib = LoadDXT(3, surfaceDesc, io, handle);
-				break;
-			case FOURCC_DXT5:
-				dib = LoadDXT(5, surfaceDesc, io, handle);
-				break;
+	if ((dwFlags & DDPF_FOURCC) == DDPF_FOURCC) {
+		if (surfaceDesc->ddspf.dwFourCC == FOURCC_DX10) {
+			return LoadDXT10(surfaceDesc, header_only, io, handle);
+		}
+
+		const DDSBlockFormat format = GetFourCCBlockFormat(surfaceDesc->ddspf.dwFourCC);
+		if (format != DDS_BLOCK_UNKNOWN) {
+			return LoadBlocks(format, surfaceDesc, header_only, io, handle);
 		}
 	}
 
-	return dib;
+	return NULL;
 }
 
 /*
@@ -916,4 +970,5 @@ InitDDS(Plugin *plugin, int format_id) {
 	plugin->supports_export_bpp_proc = SupportsExportDepth;
 	plugin->supports_export_type_proc = SupportsExportType;
 	plugin->supports_icc_profiles_proc = NULL;
+	plugin->supports_no_pixels_proc = SupportsNoPixels;
 }
